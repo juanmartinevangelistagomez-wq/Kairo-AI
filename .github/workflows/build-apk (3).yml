@@ -1,0 +1,702 @@
+name: Compilar APK de Kairo
+
+# Compila Kairo: la página (index.html) dentro de una app Android con Capacitor
+# y el núcleo nativo en Kotlin (KairoCore, KairoSave y el servicio de segundo plano).
+#
+# Firma del APK: usa tu clave guardada en GitHub Secrets (ver KOTLIN-INTEGRACION.md).
+# Si no hay clave en Secrets, compila igual con una clave temporal y lo avisa en el resumen.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kairo-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Preparar proyecto
+        run: |
+          mkdir -p www && cp index.html www/index.html
+          cat > package.json <<'EOF'
+          {"name":"kairo","version":"1.0.0","private":true,"dependencies":{"@capacitor/core":"^6.1.0","@capacitor/android":"^6.1.0","@capacitor/app":"^6.0.0","@capacitor/filesystem":"^6.0.0","@capacitor/share":"^6.0.0"},"devDependencies":{"@capacitor/cli":"^6.1.0"}}
+          EOF
+          cat > capacitor.config.json <<'EOF'
+          {"appId":"com.kairo.app","appName":"Kairo","webDir":"www","plugins":{"CapacitorHttp":{"enabled":false}}}
+          EOF
+      - run: npm install
+      - run: npx cap add android
+      - name: Configurar soporte Kotlin
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re
+          root = Path("android/build.gradle")
+          app = Path("android/app/build.gradle")
+          if not root.exists() or not app.exists():
+              raise SystemExit("No se encontraron los archivos Gradle generados por Capacitor")
+          r = root.read_text()
+          if "kotlin-gradle-plugin" not in r:
+              pattern = r"(classpath\s+['\"]com\.android\.tools\.build:gradle:[^'\"]+['\"])"
+              r, count = re.subn(pattern, r"\1\n        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22'", r, count=1)
+              if count == 0:
+                  raise SystemExit("No se pudo localizar Android Gradle Plugin en android/build.gradle")
+              root.write_text(r)
+          a = app.read_text()
+          if "kotlin-android" not in a and "org.jetbrains.kotlin.android" not in a:
+              if "apply plugin: 'com.android.application'" in a:
+                  a = a.replace("apply plugin: 'com.android.application'", "apply plugin: 'com.android.application'\napply plugin: 'kotlin-android'", 1)
+              elif 'apply plugin: "com.android.application"' in a:
+                  a = a.replace('apply plugin: "com.android.application"', 'apply plugin: "com.android.application"\napply plugin: "kotlin-android"', 1)
+              else:
+                  raise SystemExit("No se pudo localizar el plugin Android en android/app/build.gradle")
+          if "kotlinOptions" not in a:
+              a, count = re.subn(r"(android\s*\{)", r"\1\n    kotlinOptions { jvmTarget = '17' }", a, count=1)
+              if count == 0:
+                  raise SystemExit("No se pudo localizar el bloque android en android/app/build.gradle")
+          app.write_text(a)
+          print("Soporte Kotlin configurado")
+          PYCODE
+      - name: Núcleo nativo Kotlin (KairoCore, guardado y segundo plano)
+        run: |
+          D=android/app/src/main/java/com/kairo/app
+          mkdir -p $D
+          rm -f $D/KairoSavePlugin.java
+          cat > $D/KairoCorePlugin.kt <<'EOF'
+          package com.kairo.app
+
+          import android.Manifest
+          import android.app.ActivityManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.getcapacitor.JSObject
+          import com.getcapacitor.Plugin
+          import com.getcapacitor.PluginCall
+          import com.getcapacitor.PluginMethod
+          import com.getcapacitor.annotation.CapacitorPlugin
+
+          /**
+           * Núcleo nativo de Kairo (Kotlin).
+           * Todo lo que la página necesita del teléfono pasa por aquí. Cada función termina siempre
+           * con resolve o reject, así la interfaz nunca se queda esperando una respuesta.
+           */
+          @CapacitorPlugin(name = "KairoCore")
+          class KairoCorePlugin : Plugin() {
+
+              companion object {
+                  const val RUNTIME = "Kairo Native Runtime"
+                  const val VERSION = "0.2.0"
+                  private const val REQ_NOTIFICATIONS = 7301
+              }
+
+              private var askedNotifications = false
+
+              /** Datos del teléfono: sirven para adaptar Kairo a móviles de poca memoria. */
+              @PluginMethod
+              fun getDeviceInfo(call: PluginCall) {
+                  try {
+                      val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                      val mem = ActivityManager.MemoryInfo()
+                      am.getMemoryInfo(mem)
+                      val result = JSObject()
+                      result.put("manufacturer", Build.MANUFACTURER ?: "Desconocido")
+                      result.put("model", Build.MODEL ?: "Desconocido")
+                      result.put("androidVersion", Build.VERSION.RELEASE ?: "Desconocida")
+                      result.put("sdkInt", Build.VERSION.SDK_INT)
+                      result.put("totalMemMb", mem.totalMem / (1024L * 1024L))
+                      result.put("availMemMb", mem.availMem / (1024L * 1024L))
+                      result.put("lowRam", am.isLowRamDevice)
+                      result.put("cpuCores", Runtime.getRuntime().availableProcessors())
+                      result.put("runtime", RUNTIME)
+                      result.put("language", "Kotlin")
+                      call.resolve(result)
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "No se pudo leer la información del dispositivo")
+                  }
+              }
+
+              /** Comprueba que el módulo nativo está disponible y en qué versión. */
+              @PluginMethod
+              fun getRuntimeStatus(call: PluginCall) {
+                  val result = JSObject()
+                  result.put("available", true)
+                  result.put("runtime", RUNTIME)
+                  result.put("version", VERSION)
+                  result.put("keepAlive", KairoKeepAliveService.running)
+                  call.resolve(result)
+              }
+
+              /** Mantiene vivo el proceso mientras Kairo termina una respuesta con la app minimizada. */
+              @PluginMethod
+              fun startKeepAlive(call: PluginCall) {
+                  try {
+                      val intent = Intent(context, KairoKeepAliveService::class.java)
+                      intent.putExtra(KairoKeepAliveService.EXTRA_TITLE, call.getString("title", "Kairo está trabajando"))
+                      intent.putExtra(KairoKeepAliveService.EXTRA_TEXT, call.getString("text", "Terminando tu respuesta…"))
+                      ContextCompat.startForegroundService(context, intent)
+                      askNotificationPermissionOnce()
+                      val result = JSObject()
+                      result.put("active", true)
+                      call.resolve(result)
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "No se pudo mantener Kairo activo en segundo plano")
+                  }
+              }
+
+              /** Libera el proceso cuando ya no hay respuestas en curso. */
+              @PluginMethod
+              fun stopKeepAlive(call: PluginCall) {
+                  try {
+                      context.stopService(Intent(context, KairoKeepAliveService::class.java))
+                      val result = JSObject()
+                      result.put("active", false)
+                      call.resolve(result)
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "No se pudo detener el modo segundo plano")
+                  }
+              }
+
+              /** Android 13+ pide permiso para mostrar el aviso del servicio. Se pregunta una sola vez. */
+              private fun askNotificationPermissionOnce() {
+                  if (askedNotifications || Build.VERSION.SDK_INT < 33) return
+                  askedNotifications = true
+                  val act = activity ?: return
+                  if (ContextCompat.checkSelfPermission(act, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+                  act.runOnUiThread {
+                      ActivityCompat.requestPermissions(act, arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
+                  }
+              }
+          }
+          EOF
+          cat > $D/KairoKeepAliveService.kt <<'EOF'
+          package com.kairo.app
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import androidx.core.app.NotificationCompat
+
+          /**
+           * Servicio en primer plano: evita que Android congele o cierre Kairo mientras termina
+           * una respuesta con la app minimizada o la pantalla apagada.
+           * Tiene un tope de seguridad: se apaga solo a los 10 minutos si nadie lo detiene.
+           */
+          class KairoKeepAliveService : Service() {
+
+              companion object {
+                  const val EXTRA_TITLE = "title"
+                  const val EXTRA_TEXT = "text"
+                  private const val CHANNEL_ID = "kairo_background"
+                  private const val NOTIFICATION_ID = 4201
+                  private const val MAX_RUN_MS = 10L * 60L * 1000L
+
+                  @Volatile
+                  var running = false
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private val autoStop = Runnable { stopSelf() }
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Kairo está trabajando"
+                  val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Terminando tu respuesta…"
+                  try {
+                      createChannel()
+                      val notification = buildNotification(title, text)
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                      } else {
+                          startForeground(NOTIFICATION_ID, notification)
+                      }
+                  } catch (e: Exception) {
+                      running = false
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  running = true
+                  holdWakeLock()
+                  handler.removeCallbacks(autoStop)
+                  handler.postDelayed(autoStop, MAX_RUN_MS)
+                  return START_NOT_STICKY
+              }
+
+              override fun onTaskRemoved(rootIntent: Intent?) {
+                  // Si cierras Kairo deslizándolo en recientes, el servicio se apaga con él.
+                  stopSelf()
+                  super.onTaskRemoved(rootIntent)
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  handler.removeCallbacks(autoStop)
+                  try {
+                      wakeLock?.let { if (it.isHeld) it.release() }
+                  } catch (e: Exception) {
+                      // Nada que hacer: el sistema ya liberó el bloqueo.
+                  }
+                  wakeLock = null
+                  super.onDestroy()
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT < 26) return
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+                  val channel = NotificationChannel(CHANNEL_ID, "Kairo en segundo plano", NotificationManager.IMPORTANCE_LOW)
+                  channel.description = "Aviso mientras Kairo termina una respuesta con la app minimizada."
+                  channel.setShowBadge(false)
+                  nm.createNotificationChannel(channel)
+              }
+
+              private fun buildNotification(title: String, text: String): Notification {
+                  val launch = packageManager.getLaunchIntentForPackage(packageName)
+                  val flags = if (Build.VERSION.SDK_INT >= 23) {
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  } else {
+                      PendingIntent.FLAG_UPDATE_CURRENT
+                  }
+                  val pending = if (launch != null) PendingIntent.getActivity(this, 0, launch, flags) else null
+                  return NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.stat_notify_sync)
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                      .setContentIntent(pending)
+                      .build()
+              }
+
+              private fun holdWakeLock() {
+                  try {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      val lock = wakeLock ?: pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kairo:background").also {
+                          it.setReferenceCounted(false)
+                          wakeLock = it
+                      }
+                      lock.acquire(MAX_RUN_MS)
+                  } catch (e: Exception) {
+                      // Sin bloqueo de CPU el servicio sigue funcionando; solo es menos resistente con pantalla apagada.
+                  }
+              }
+          }
+          EOF
+          cat > $D/KairoSavePlugin.kt <<'EOF'
+          package com.kairo.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.provider.OpenableColumns
+          import androidx.activity.result.ActivityResult
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.media.MediaScannerConnection
+          import android.os.Build
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.util.Base64
+          import androidx.annotation.RequiresApi
+          import androidx.core.app.ActivityCompat
+          import androidx.core.content.ContextCompat
+          import com.getcapacitor.JSObject
+          import com.getcapacitor.Plugin
+          import com.getcapacitor.PluginCall
+          import com.getcapacitor.PluginMethod
+          import com.getcapacitor.annotation.ActivityCallback
+          import com.getcapacitor.annotation.CapacitorPlugin
+          import java.io.File
+          import java.io.FileOutputStream
+
+          /**
+           * Guarda archivos en Descargas/Kairo. Mismo nombre y misma llamada que antes (KairoSave.save),
+           * así que la página no cambia. Mejoras: nombres seguros, sin pisar archivos existentes y
+           * permiso de almacenamiento en Android 9 o anterior.
+           */
+          @CapacitorPlugin(name = "KairoSave")
+          class KairoSavePlugin : Plugin() {
+
+              companion object {
+                  private const val FOLDER = "Kairo"
+                  private const val REQ_STORAGE = 7302
+                  private val BAD_CHARS = Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]+")
+              }
+
+              @PluginMethod
+              fun save(call: PluginCall) {
+                  val data = call.getString("data")
+                  if (data.isNullOrEmpty()) {
+                      call.reject("sin datos")
+                      return
+                  }
+                  val name = cleanName(call.getString("name"))
+                  val mime = call.getString("mime") ?: "application/octet-stream"
+                  try {
+                      val bytes = Base64.decode(data, Base64.DEFAULT)
+                      val savedName = if (Build.VERSION.SDK_INT >= 29) {
+                          saveToDownloads(name, mime, bytes)
+                      } else {
+                          saveLegacy(name, bytes)
+                      }
+                      val result = JSObject()
+                      result.put("path", "Download/$FOLDER/$savedName")
+                      result.put("name", savedName)
+                      call.resolve(result)
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "error")
+                  }
+              }
+
+              /** Abre el selector de Android para que el usuario elija dónde guardar (Drive, Descargas, etc.). */
+              @PluginMethod
+              fun saveAs(call: PluginCall) {
+                  val data = call.getString("data")
+                  if (data.isNullOrEmpty()) {
+                      call.reject("sin datos")
+                      return
+                  }
+                  val name = cleanName(call.getString("name"))
+                  val mime = call.getString("mime") ?: "application/octet-stream"
+                  val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                  intent.addCategory(Intent.CATEGORY_OPENABLE)
+                  intent.type = mime
+                  intent.putExtra(Intent.EXTRA_TITLE, name)
+                  try {
+                      startActivityForResult(call, intent, "saveAsResult")
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "error")
+                  }
+              }
+
+              @ActivityCallback
+              private fun saveAsResult(call: PluginCall?, result: ActivityResult) {
+                  if (call == null) return
+                  val uri = result.data?.data
+                  if (result.resultCode != Activity.RESULT_OK || uri == null) {
+                      call.reject("CANCELADO")
+                      return
+                  }
+                  try {
+                      val bytes = Base64.decode(call.getString("data") ?: "", Base64.DEFAULT)
+                      val out = context.contentResolver.openOutputStream(uri, "wt")
+                          ?: throw IllegalStateException("no se pudo abrir el archivo")
+                      out.use { it.write(bytes) }
+                      var finalName = call.getString("name") ?: "archivo"
+                      context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                          if (c.moveToFirst()) finalName = c.getString(0) ?: finalName
+                      }
+                      val r = JSObject()
+                      r.put("name", finalName)
+                      r.put("uri", uri.toString())
+                      call.resolve(r)
+                  } catch (e: Exception) {
+                      call.reject(e.message ?: "error")
+                  }
+              }
+
+              private fun cleanName(raw: String?): String {
+                  val n = (raw ?: "").replace(BAD_CHARS, "_").trim().trimStart('.').take(120)
+                  return if (n.isEmpty()) "kairo-archivo" else n
+              }
+
+              /** Android 10 o superior: MediaStore, sin permisos. */
+              @RequiresApi(Build.VERSION_CODES.Q)
+              private fun saveToDownloads(name: String, mime: String, bytes: ByteArray): String {
+                  val resolver = context.contentResolver
+                  val values = ContentValues()
+                  values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                  values.put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                  values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + FOLDER)
+                  values.put(MediaStore.MediaColumns.IS_PENDING, 1)
+                  val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                      ?: throw IllegalStateException("no se pudo crear el archivo")
+                  try {
+                      val out = resolver.openOutputStream(uri) ?: throw IllegalStateException("no se pudo abrir el archivo")
+                      out.use { it.write(bytes) }
+                      val done = ContentValues()
+                      done.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                      resolver.update(uri, done, null, null)
+                  } catch (e: Exception) {
+                      resolver.delete(uri, null, null)
+                      throw e
+                  }
+                  // Android puede renombrar si ya existía un archivo igual: devolvemos el nombre real.
+                  var finalName = name
+                  resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                      if (c.moveToFirst()) finalName = c.getString(0) ?: name
+                  }
+                  return finalName
+              }
+
+              /** Android 9 o anterior: carpeta pública de Descargas, con permiso de almacenamiento. */
+              private fun saveLegacy(name: String, bytes: ByteArray): String {
+                  if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      val act = activity
+                      if (act != null) {
+                          act.runOnUiThread {
+                              ActivityCompat.requestPermissions(act, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE)
+                          }
+                      }
+                      throw SecurityException("Concede el permiso de almacenamiento y vuelve a intentarlo")
+                  }
+                  val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), FOLDER)
+                  if (!dir.exists() && !dir.mkdirs()) throw IllegalStateException("no se pudo crear la carpeta Kairo")
+                  var target = File(dir, name)
+                  if (target.exists()) {
+                      val dot = name.lastIndexOf('.')
+                      val base = if (dot > 0) name.substring(0, dot) else name
+                      val ext = if (dot > 0) name.substring(dot) else ""
+                      var i = 1
+                      while (target.exists() && i < 1000) {
+                          target = File(dir, "$base ($i)$ext")
+                          i++
+                      }
+                  }
+                  FileOutputStream(target).use { it.write(bytes) }
+                  MediaScannerConnection.scanFile(context, arrayOf(target.absolutePath), null, null)
+                  return target.name
+              }
+          }
+          EOF
+          cat > $D/KairoWinPlugin.kt <<'EOF'
+          package com.kairo.app
+
+          import android.graphics.Color
+          import android.os.Build
+          import android.view.WindowManager
+          import androidx.core.view.WindowCompat
+          import androidx.core.view.WindowInsetsCompat
+          import androidx.core.view.WindowInsetsControllerCompat
+          import com.getcapacitor.Plugin
+          import com.getcapacitor.PluginCall
+          import com.getcapacitor.PluginMethod
+          import com.getcapacitor.annotation.CapacitorPlugin
+
+          /** Ventana de Kairo: color de las franjas de Android, zona de la cámara y pantalla completa. */
+          @CapacitorPlugin(name = "KairoWin")
+          class KairoWinPlugin : Plugin() {
+
+              override fun load() {
+                  val act = activity ?: return
+                  act.runOnUiThread {
+                      if (Build.VERSION.SDK_INT >= 28) {
+                          val lp = act.window.attributes
+                          lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                          act.window.attributes = lp
+                      }
+                  }
+              }
+
+              @PluginMethod
+              fun color(call: PluginCall) {
+                  val act = activity
+                  val hex = call.getString("hex")
+                  if (act == null || hex == null) {
+                      call.reject("sin color")
+                      return
+                  }
+                  act.runOnUiThread {
+                      try {
+                          val c = Color.parseColor(hex)
+                          val window = act.window
+                          window.decorView.setBackgroundColor(c)
+                          window.statusBarColor = c
+                          window.navigationBarColor = c
+                          val light = (Color.red(c) * 299 + Color.green(c) * 587 + Color.blue(c) * 114) / 1000 > 150
+                          val bars = WindowCompat.getInsetsController(window, window.decorView)
+                          bars.isAppearanceLightStatusBars = light
+                          bars.isAppearanceLightNavigationBars = light
+                          call.resolve()
+                      } catch (e: Exception) {
+                          call.reject(e.message ?: "color no válido")
+                      }
+                  }
+              }
+
+              @PluginMethod
+              fun full(call: PluginCall) {
+                  val act = activity
+                  if (act == null) {
+                      call.reject("sin ventana")
+                      return
+                  }
+                  val on = call.getBoolean("on", false) == true
+                  act.runOnUiThread {
+                      val bars = WindowCompat.getInsetsController(act.window, act.window.decorView)
+                      bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      if (on) bars.hide(WindowInsetsCompat.Type.systemBars())
+                      else bars.show(WindowInsetsCompat.Type.systemBars())
+                      call.resolve()
+                  }
+              }
+          }
+          EOF
+          cat > $D/MainActivity.java <<'EOF'
+          package com.kairo.app;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              registerPlugin(KairoSavePlugin.class);
+              registerPlugin(KairoCorePlugin.class);
+              registerPlugin(KairoWinPlugin.class);
+              super.onCreate(savedInstanceState);
+            }
+          }
+          EOF
+      - name: Permisos y servicio en el manifest
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path("android/app/src/main/AndroidManifest.xml")
+          m = p.read_text(encoding="utf-8")
+          if "<application" not in m or "</application>" not in m:
+              raise SystemExit("No se pudo leer el AndroidManifest.xml generado")
+          perms = [
+              "android.permission.RECORD_AUDIO",
+              "android.permission.CAMERA",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.WAKE_LOCK",
+          ]
+          block = "".join('<uses-permission android:name="%s" />\n    ' % x for x in perms if x not in m)
+          if "WRITE_EXTERNAL_STORAGE" not in m:
+              block += '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    '
+          m = m.replace("<application", block + "<application", 1)
+          if "KairoKeepAliveService" not in m:
+              svc = '<service android:name="com.kairo.app.KairoKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />\n    '
+              m = m.replace("</application>", "    " + svc + "</application>", 1)
+          p.write_text(m, encoding="utf-8")
+          print("Manifest actualizado")
+          PYCODE
+      - run: npx cap sync android
+      - name: Icono de Kairo (cubo)
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          res = Path("android/app/src/main/res")
+          NS = 'xmlns:android="http://schemas.android.com/apk/res/android"'
+          OUTLINE = ("M725,489.5 Q800,449.5 875,489.5 L1038,581.5 Q1112.5,623 1112.5,710 "
+                     "L1112.5,890 Q1112.5,977 1038,1018 L875,1110 Q800,1151 725,1110 "
+                     "L562,1018 Q487.5,977 487.5,890 L487.5,710 Q487.5,623 562,581.5 Z")
+          EDGES = "M500,631 L800,800 L1100,631 M800,800 L800,1130"
+
+          def stroke(d):
+              return ('<path android:pathData="%s" android:strokeColor="#FFFFFF" '
+                      'android:strokeWidth="78" android:strokeLineJoin="round"/>' % d)
+
+          cube = stroke(OUTLINE) + stroke(EDGES)
+
+          def vector(size, body):
+              return ('<vector %s android:width="108dp" android:height="108dp" '
+                      'android:viewportWidth="%d" android:viewportHeight="%d">%s</vector>\n' % (NS, size, size, body))
+
+          def write(rel, text):
+              p = res / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_text(text, encoding="utf-8")
+
+          write("drawable/kairo_fondo.xml",
+                '<shape %s><gradient android:angle="315" android:startColor="#1170E7" '
+                'android:centerColor="#4677EE" android:endColor="#7C7EF5"/></shape>\n' % NS)
+          write("drawable/kairo_cubo.xml",
+                vector(2400, '<group android:translateX="400" android:translateY="400">%s</group>' % cube))
+
+          # Borrar los iconos de Capacitor
+          for f in res.glob("mipmap-*/ic_launcher*"):
+              f.unlink()
+
+          adaptive = ('<adaptive-icon %s><background android:drawable="@drawable/kairo_fondo"/>'
+                      '<foreground android:drawable="@drawable/kairo_cubo"/></adaptive-icon>\n' % NS)
+          box = ('<path android:fillColor="#4677EE" android:pathData="M360,0 L1240,0 Q1600,0 1600,360 '
+                 'L1600,1240 Q1600,1600 1240,1600 L360,1600 Q0,1600 0,1240 L0,360 Q0,0 360,0 Z"/>')
+          for name in ("ic_launcher", "ic_launcher_round"):
+              write("mipmap-anydpi-v26/%s.xml" % name, adaptive)
+              write("mipmap-anydpi/%s.xml" % name, vector(1600, box + cube))   # Android 7 o anterior
+          print("Icono de Kairo aplicado")
+          PYCODE
+      - name: Preparar firma
+        env:
+          KAIRO_KEYSTORE_B64: ${{ secrets.KAIRO_KEYSTORE_B64 }}
+          KAIRO_KEYSTORE_PASSWORD: ${{ secrets.KAIRO_KEYSTORE_PASSWORD }}
+          KAIRO_KEY_ALIAS: ${{ secrets.KAIRO_KEY_ALIAS }}
+        run: |
+          if [ -n "$KAIRO_KEYSTORE_B64" ] && [ -n "$KAIRO_KEYSTORE_PASSWORD" ] && [ -n "$KAIRO_KEY_ALIAS" ]; then
+            KS="$RUNNER_TEMP/kairo-firma.keystore"
+            echo "$KAIRO_KEYSTORE_B64" | base64 -d > "$KS"
+            if ! keytool -list -keystore "$KS" -storepass "$KAIRO_KEYSTORE_PASSWORD" -alias "$KAIRO_KEY_ALIAS" > /dev/null 2>&1; then
+              echo "::error::Los Secrets de firma no coinciden (clave, contraseña o alias incorrectos). Revisa KAIRO_KEYSTORE_B64, KAIRO_KEYSTORE_PASSWORD y KAIRO_KEY_ALIAS."
+              exit 1
+            fi
+            echo "KAIRO_KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
+            cat >> android/app/build.gradle <<'GRADLE'
+
+          // Firma propia de Kairo (la agrega el workflow cuando hay clave en Secrets)
+          android {
+              signingConfigs {
+                  kairo {
+                      storeFile file(System.getenv("KAIRO_KEYSTORE_FILE"))
+                      storePassword System.getenv("KAIRO_KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("KAIRO_KEY_ALIAS")
+                      keyPassword System.getenv("KAIRO_KEY_PASSWORD") ?: System.getenv("KAIRO_KEYSTORE_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  debug { signingConfig signingConfigs.kairo }
+              }
+          }
+          GRADLE
+            echo "Firma: clave propia desde Secrets" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::No hay clave de firma en Secrets: este APK se firma con una clave temporal y no se podrá instalar encima de una versión anterior (hay que desinstalarla antes)."
+            echo "Firma: clave temporal (sin Secrets). Este APK no se instala encima de versiones anteriores; configura la clave como indica KOTLIN-INTEGRACION.md." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Compilar APK
+        env:
+          KAIRO_KEYSTORE_PASSWORD: ${{ secrets.KAIRO_KEYSTORE_PASSWORD }}
+          KAIRO_KEY_ALIAS: ${{ secrets.KAIRO_KEY_ALIAS }}
+          KAIRO_KEY_PASSWORD: ${{ secrets.KAIRO_KEY_PASSWORD }}
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kairo-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
